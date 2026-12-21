@@ -1,0 +1,80 @@
+/* 主动消息 —— 只补一点面板细节，其余沿用酒馆原生样式 */
+
+#am_container .am-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin: 6px 0;
+}
+
+#am_container fieldset {
+    margin-bottom: 10px;
+}
+
+#am_container small {
+    opacity: 0.75;
+    display: block;
+    margin-top: 4px;
+    line-height: 1.4;
+}
+
+#am_container .am-status {
+    margin-top: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(127, 127, 127, 0.12);
+    font-size: 0.9em;
+    line-height: 1.5;
+}
+
+#am_container .am-nav-item {
+    padding: 4px 12px;
+    font-size: 0.9em;
+}
+
+#am_container .am-nav-active {
+    border-color: var(--SmartThemeQuoteColor, #e8a33d);
+    box-shadow: 0 0 0 1px var(--SmartThemeQuoteColor, #e8a33d) inset;
+}
+
+#am_container .am-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(127, 127, 127, 0.2);
+}
+
+#am_container .am-item-next {
+    opacity: 0.7;
+    font-size: 0.85em;
+}
+
+#am_container .am-item-del {
+    margin-left: auto;
+}
+
+#am_container .am-history-row {
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(127, 127, 127, 0.15);
+    word-break: break-word;
+}
+
+#am_container textarea {
+    width: 100%;
+}
+
+@media (max-width: 600px) {
+    #am_container .am-row input[type="number"],
+    #am_container .am-row input[type="text"],
+    #am_container .am-row input[type="time"],
+    #am_container .am-row input[type="datetime-local"] {
+        min-width: 90px;
+    }
+
+    #am_container .am-item-del {
+        margin-left: 0;
+    }
+}
