@@ -24,6 +24,7 @@ const DEFAULTS = {
     idleEnabled: true,
     idleMinutes: 30,
     idleJitter: 10,
+    idlePrompt: '',
     scheduleEnabled: false,
     activeStart: '09:00',
     activeEnd: '24:00',
@@ -141,10 +142,15 @@ function pushHistory(text, source) {
 
 let generating = false;
 
+const DEFAULT_IDLE_PROMPT = '（现在是 {time}，你和对方已经 {gap} 分钟没有说话了。你想起了 TA，决定主动发一条消息。）';
+
 function buildIdleHint(gapMinutes) {
     const now = new Date();
     const hhmm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
-    return `（现在是 ${hhmm}，你和对方已经 ${gapMinutes} 分钟没有说话了。你想起了 TA，决定主动发一条消息。）`;
+    const tpl = (cfg && cfg.idlePrompt && String(cfg.idlePrompt).trim()) || DEFAULT_IDLE_PROMPT;
+    return String(tpl)
+        .replace(/\{time\}/g, hhmm)
+        .replace(/\{gap\}/g, String(gapMinutes));
 }
 
 async function speak(hint, source) {
@@ -340,6 +346,11 @@ const PANEL_HTML = `
             <span>分钟</span>
           </div>
           <small>只在活跃时段内累计时间；期间你或 TA 说话都会重新计时。</small>
+          <div class="am-row" style="margin-top:10px">
+            <label for="am_idle_prompt">触发时发给模型的提示词：</label>
+          </div>
+          <textarea id="am_idle_prompt" class="text_pole" rows="3" placeholder="（现在是 {time}，你和对方已经 {gap} 分钟没有说话了。你想起了 TA，决定主动发一条消息。）"></textarea>
+          <small>可用占位符：<code>{time}</code> 当前时间、<code>{gap}</code> 间隔分钟数。留空则用上面这段默认文案。</small>
         </fieldset>
 
         <fieldset>
@@ -477,6 +488,7 @@ function bindPanel() {
     bindNum('#am_max_per_day', 'maxPerDay');
     bindText('#am_active_start', 'activeStart');
     bindText('#am_active_end', 'activeEnd');
+    bindText('#am_idle_prompt', 'idlePrompt');
 
     $all('input[name="am_new_type"]').forEach((r) => {
         r.addEventListener('change', () => {
@@ -643,6 +655,7 @@ window.__activeMessage = {
     fire: () => speak(buildIdleHint(Number(cfg.idleMinutes) || 30), 'manual'),
     parseClock,
     inActiveWindow,
+    buildIdleHint,
     // 调试/测试用：改配置不改盘
     setConfig: (patch) => { Object.assign(cfg, patch || {}); return cfg; },
     tick: () => tick(),
