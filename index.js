@@ -420,9 +420,12 @@ function $(sel) { return document.querySelector(sel); }
 function $all(sel) { return Array.from(document.querySelectorAll(sel)); }
 
 function bindPanel() {
-    const host = $('#extensions_settings');
+    // 不同版本酒馆的挂载点不同，按顺序找
+    const host = document.getElementById('extensions_settings')
+        || document.getElementById('extensions_settings2')
+        || document.getElementById('extensions_settings3');
     if (!host) { setTimeout(bindPanel, 500); return; }
-    if ($('#am_container')) return;
+    if (document.getElementById('am_container')) return;
     host.insertAdjacentHTML('beforeend', PANEL_HTML);
 
     $('#am_nav').addEventListener('click', (e) => {
