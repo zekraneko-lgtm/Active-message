@@ -1,4 +1,4 @@
-{
+﻿{
     "display_name": "主动消息",
     "loading_order": 101,
     "requires": [],
@@ -6,6 +6,6 @@
     "js": "index.js",
     "css": "style.css",
     "author": "zekraneko-lgtm",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "auto_update": false
 }

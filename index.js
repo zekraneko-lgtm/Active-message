@@ -1,4 +1,4 @@
-/* 主动消息 (Active Message)
+﻿/* 主动消息 (Active Message)
  * 三种触发方式，共用一个生成通道：
  *   ① 空闲：活跃时段内累计「多久没说话」超过阈值
  *   ② 定时：一次 / 每天 / 倒计时（用户自己设的）
@@ -476,7 +476,7 @@ const PANEL_HTML = `
       <div id="am_nav" style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap;">
         <div class="menu_button interactable am-nav-item" data-tab="global">全局设置</div>
         <div class="menu_button interactable am-nav-item" data-tab="schedule">定时任务</div>
-        <div class="menu_button interactable am-nav-item" data-tab="self">她的预约</div>
+        <div class="menu_button interactable am-nav-item" data-tab="self">预约</div>
         <div class="menu_button interactable am-nav-item" data-tab="history">记录</div>
       </div>
 
@@ -595,7 +595,7 @@ const PANEL_HTML = `
 
       <div id="am_sec_self" style="display:none">
         <fieldset>
-          <legend>她的预约</legend>
+          <legend>预约</legend>
           <small>角色自己约的时间，到点会主动来找你。</small>
           <div id="am_self_list" style="margin-top:8px"></div>
         </fieldset>
