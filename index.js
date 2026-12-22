@@ -1,7 +1,8 @@
 /* 主动消息 (Active Message)
- * 两大触发方式，共用一个生成通道：
+ * 三种触发方式，共用一个生成通道：
  *   ① 空闲：活跃时段内累计「多久没说话」超过阈值
- *   ② 定时：一次 / 每天 / 倒计时
+ *   ② 定时：一次 / 每天 / 倒计时（用户自己设的）
+ *   ③ 自调度：角色在回复里写 <找老婆 22:00> / <找老婆 +30>，到点自己来找你
  *
  * 生成方式：setExtensionPrompt 注入一条看不见的情境提示 → generate('normal')。
  * 也就是说回复走角色卡的系统提示词，正常带 <推送> 标记，由推送脚本负责通知。
@@ -10,6 +11,10 @@
 const MODULE = 'active_message';
 const HINT_KEY = 'gg_active_message_hint';
 const TICK_MS = 30 * 1000;
+
+// 自调度标记：<找老婆 22:00> 或 <找老婆 +30>
+const SELF_TAG_RE = /^[ \t]*<找老婆\s*(\d{1,2}:\d{2}|[+＋]\d+)\s*>[^\n]*$/gm;
+const DEFAULT_SELF_PROMPT = '（现在是 {time}，已经到了你之前决定主动发消息的时间了。）';
 
 // extension_prompt_types.IN_CHAT = 1, extension_prompt_roles.SYSTEM = 0
 const PROMPT_IN_CHAT = 1;
@@ -30,6 +35,13 @@ const DEFAULTS = {
     activeEnd: '24:00',
     ignoreQuietForSchedule: false,
     maxPerDay: 6,
+    // 自调度（角色在回复里写 <找老婆 …>）
+    selfPrompt: '',
+    selfMaxPending: 5,
+    selfMaxLeadHours: 12,
+    selfMissedHours: 6,
+    selfScheduled: [],
+    selfProcessed: [],
     items: [],
     history: [],
     state: {
@@ -62,6 +74,8 @@ function loadConfig() {
     cfg.state = Object.assign({}, DEFAULTS.state, (saved && saved.state) || {});
     if (!Array.isArray(cfg.items)) cfg.items = [];
     if (!Array.isArray(cfg.history)) cfg.history = [];
+    if (!Array.isArray(cfg.selfScheduled)) cfg.selfScheduled = [];
+    if (!Array.isArray(cfg.selfProcessed)) cfg.selfProcessed = [];
     c.extensionSettings[MODULE] = cfg;
     return cfg;
 }
@@ -242,6 +256,144 @@ function fireItem(item) {
     });
 }
 
+/* ================= 自调度（<找老婆 …>） ================= */
+
+function parseSelfSpec(spec) {
+    const raw = String(spec || '').trim();
+    if (!raw) return 0;
+
+    // 相对时间：<找老婆 +30>
+    if (/^[+＋]\d+$/.test(raw)) {
+        const mins = parseInt(raw.replace(/[+＋]/, ''), 10);
+        if (!mins || mins < 1) return 0;
+        return Date.now() + mins * 60000;
+    }
+
+    // 绝对时间：<找老婆 22:00>，已过则顺延到明天
+    const m = /^(\d{1,2}):(\d{2})$/.exec(raw);
+    if (!m) return 0;
+    const h = parseInt(m[1], 10);
+    const mi = parseInt(m[2], 10);
+    if (h > 23 || mi > 59) return 0;
+    const d = new Date();
+    d.setHours(h, mi, 0, 0);
+    if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
+    return d.getTime();
+}
+
+function selfPromptText(item, lateMinutes) {
+    const now = new Date();
+    const hhmm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+    const tpl = String(cfg.selfPrompt || '').trim() || DEFAULT_SELF_PROMPT;
+    let out = String(tpl)
+        .replace(/\{time\}/g, hhmm)
+        .replace(/\{note\}/g, item.note || '');
+    if (lateMinutes > 1) out += `（比原定时间晚了 ${lateMinutes} 分钟。）`;
+    return out;
+}
+
+/** 扫描最后一条 AI 消息里的 <找老婆 …> 标记，登记待触发 */
+function scanSelfSchedule() {
+    if (!cfg) return;
+    const c = ctx();
+    if (!c || !c.chatId || !Array.isArray(c.chat) || !c.chat.length) return;
+
+    const idx = c.chat.length - 1;
+    const msg = c.chat[idx];
+    if (!msg || msg.is_user || msg.is_system) return;
+
+    const text = String(msg.mes || '');
+    if (!text.includes('<找老婆')) return;
+
+    const re = new RegExp(SELF_TAG_RE.source, SELF_TAG_RE.flags);
+    let m;
+    let changed = false;
+
+    while ((m = re.exec(text)) !== null) {
+        const spec = m[1];
+        const dueAt = parseSelfSpec(spec);
+        if (!dueAt) { LOG('无法解析时间，忽略：', spec); continue; }
+
+        const key = `${c.chatId}:${idx}:${msg.send_date || ''}:${spec}`;
+        if (cfg.selfProcessed.includes(key)) continue;
+
+        const now = Date.now();
+        if (dueAt - now > Number(cfg.selfMaxLeadHours || 12) * 3600000) {
+            LOG('约得太远，忽略：', spec);
+            continue;
+        }
+        if (cfg.selfScheduled.length >= Number(cfg.selfMaxPending || 5)) {
+            LOG('待触发已满，忽略：', spec);
+            continue;
+        }
+        if (cfg.selfScheduled.some((x) => Math.abs(x.dueAt - dueAt) < 60000)) {
+            LOG('同一分钟已有预约，忽略：', spec);
+            continue;
+        }
+
+        const before = text.slice(0, m.index).replace(/\s+/g, ' ').trim();
+        cfg.selfScheduled.push({
+            id: 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+            dueAt,
+            spec,
+            note: before.slice(-80),
+            chatId: c.chatId,
+            createdAt: now,
+            retryAfter: 0,
+        });
+        cfg.selfProcessed.push(key);
+        cfg.selfProcessed = cfg.selfProcessed.slice(-200);
+        changed = true;
+        LOG('已预约：', new Date(dueAt).toLocaleString(), '|', before.slice(-30));
+    }
+
+    if (changed) { save(); renderAll(); }
+}
+
+function triggerSelf(item, overdueMs) {
+    const late = Math.max(0, Math.round(overdueMs / 60000));
+    void speak(selfPromptText(item, late), late > 1 ? 'self-late' : 'self').then((ok) => {
+        if (ok) {
+            cfg.selfScheduled = cfg.selfScheduled.filter((x) => x.id !== item.id);
+        } else {
+            item.retryAfter = Date.now() + 60000;
+        }
+        save();
+        renderAll();
+    });
+}
+
+/** 处理到点的自调度（tick 里调用，返回是否处理了一条） */
+function processSelfDue(now, inWin) {
+    if (!cfg.selfScheduled.length) return false;
+
+    for (const item of cfg.selfScheduled.slice()) {
+        if (item.dueAt > now) continue;
+        if (item.retryAfter && item.retryAfter > now) continue;
+
+        const overdue = now - item.dueAt;
+        if (overdue > Number(cfg.selfMissedHours || 6) * 3600000) {
+            LOG('预约过期被丢弃：', new Date(item.dueAt).toLocaleString());
+            cfg.selfScheduled = cfg.selfScheduled.filter((x) => x.id !== item.id);
+            save();
+            continue;
+        }
+
+        const c = ctx();
+        if (!c || c.chatId !== item.chatId) continue;   // 不在那个聊天，先留着
+        if (!inWin) continue;                            // 不在活跃时段
+        if (generating) {
+            item.retryAfter = now + 60000;               // 正在生成，等一分钟
+            save();
+            continue;
+        }
+
+        triggerSelf(item, overdue);
+        return true;
+    }
+    return false;
+}
+
 /* ================= 主循环 ================= */
 
 let timerId = null;
@@ -252,6 +404,9 @@ function tick() {
         const now = Date.now();
         const d = new Date(now);
         const inWin = inActiveWindow(d);
+
+        // ---- 自调度（角色自己约的时间）优先 ----
+        processSelfDue(now, inWin);
 
         // ---- 空闲计时：只累计活跃时段内的时间 ----
         const last = cfg.state.lastTickAt || now;
@@ -321,6 +476,7 @@ const PANEL_HTML = `
       <div id="am_nav" style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap;">
         <div class="menu_button interactable am-nav-item" data-tab="global">全局设置</div>
         <div class="menu_button interactable am-nav-item" data-tab="schedule">定时任务</div>
+        <div class="menu_button interactable am-nav-item" data-tab="self">她的预约</div>
         <div class="menu_button interactable am-nav-item" data-tab="history">记录</div>
       </div>
 
@@ -361,6 +517,29 @@ const PANEL_HTML = `
             <input type="text" id="am_active_end" class="text_pole" style="width:110px" placeholder="24:00">
           </div>
           <small>可直接写 <code>9</code>、<code>09:30</code>、<code>24:00</code>；跨午夜写 <code>22:00</code> 到 <code>02:00</code>。</small>
+        </fieldset>
+
+        <fieldset>
+          <legend>自调度（角色自己约时间）</legend>
+          <small>角色在回复里写 <code>&lt;找老婆 22:00&gt;</code> 或 <code>&lt;找老婆 +30&gt;</code>，到点自动触发。</small>
+          <div class="am-row" style="margin-top:10px">
+            <label for="am_self_prompt">触发时发给模型的提示词：</label>
+          </div>
+          <textarea id="am_self_prompt" class="text_pole" rows="2" placeholder="（现在是 {time}，已经到了你之前决定主动发消息的时间了。）"></textarea>
+          <small>可用占位符：<code>{time}</code> 当前时间、<code>{note}</code> 预约时那句话。留空则用默认文案。</small>
+          <div class="am-row">
+            <label for="am_self_max_pending">待触发上限：</label>
+            <input type="number" id="am_self_max_pending" min="1" max="50" step="1" style="width:70px">
+            <span>条</span>
+            <label for="am_self_max_lead" style="margin-left:8px">最长约：</label>
+            <input type="number" id="am_self_max_lead" min="1" max="168" step="1" style="width:70px">
+            <span>小时</span>
+          </div>
+          <div class="am-row">
+            <label for="am_self_missed">错过多久内补发：</label>
+            <input type="number" id="am_self_missed" min="1" max="72" step="1" style="width:70px">
+            <span>小时</span>
+          </div>
         </fieldset>
 
         <fieldset>
@@ -411,6 +590,14 @@ const PANEL_HTML = `
         <fieldset>
           <legend>任务列表</legend>
           <div id="am_items"></div>
+        </fieldset>
+      </div>
+
+      <div id="am_sec_self" style="display:none">
+        <fieldset>
+          <legend>她的预约</legend>
+          <small>角色自己约的时间，到点会主动来找你。</small>
+          <div id="am_self_list" style="margin-top:8px"></div>
         </fieldset>
       </div>
 
@@ -489,6 +676,10 @@ function bindPanel() {
     bindText('#am_active_start', 'activeStart');
     bindText('#am_active_end', 'activeEnd');
     bindText('#am_idle_prompt', 'idlePrompt');
+    bindText('#am_self_prompt', 'selfPrompt');
+    bindNum('#am_self_max_pending', 'selfMaxPending');
+    bindNum('#am_self_max_lead', 'selfMaxLeadHours');
+    bindNum('#am_self_missed', 'selfMissedHours');
 
     $all('input[name="am_new_type"]').forEach((r) => {
         r.addEventListener('change', () => {
@@ -510,7 +701,7 @@ function bindPanel() {
 }
 
 function switchTab(tab) {
-    ['global', 'schedule', 'history'].forEach((t) => {
+    ['global', 'schedule', 'self', 'history'].forEach((t) => {
         const sec = $('#am_sec_' + t);
         if (sec) sec.style.display = t === tab ? '' : 'none';
     });
@@ -607,10 +798,35 @@ function renderHistory() {
     ).join('');
 }
 
+function renderSelf() {
+    const host = $('#am_self_list');
+    if (!host) return;
+    if (!cfg.selfScheduled.length) { host.innerHTML = '<small>还没有预约</small>'; return; }
+    const sorted = cfg.selfScheduled.slice().sort((a, b) => a.dueAt - b.dueAt);
+    host.innerHTML = sorted.map((it) => {
+        const due = new Date(it.dueAt).toLocaleString();
+        const note = String(it.note || '').replace(/</g, '&lt;');
+        return `<div class="am-item">
+            <div style="flex:1; min-width:0">
+                <div>${due} <small>(${it.spec})</small></div>
+                <small>${note}</small>
+            </div>
+            <button type="button" class="menu_button am-self-del" data-id="${it.id}">取消</button>
+        </div>`;
+    }).join('');
+
+    $all('.am-self-del').forEach((el) => el.addEventListener('click', () => {
+        cfg.selfScheduled = cfg.selfScheduled.filter((x) => x.id !== el.dataset.id);
+        save();
+        renderAll();
+    }));
+}
+
 function renderAll() {
     if (!cfg) return;
     renderStatus();
     renderItems();
+    renderSelf();
     renderHistory();
 }
 
@@ -632,12 +848,21 @@ async function boot() {
             const ev = types[name];
             if (ev) src.on(ev, onMessageActivity);
         }
+        // 新消息到达后扫一遍 <找老婆 …>
+        if (types.MESSAGE_RECEIVED) {
+            src.on(types.MESSAGE_RECEIVED, () => {
+                setTimeout(() => { try { scanSelfSchedule(); } catch (e) { LOG('扫描预约出错', e); } }, 300);
+            });
+        }
     }
+
+    // 启动时也扫一次最后一条消息（上次可能没来得及登记）
+    try { scanSelfSchedule(); } catch (e) { LOG('启动扫描出错', e); }
 
     bindPanel();
     startTimer();
     renderAll();
-    LOG('已加载', JSON.stringify({ enabled: cfg.enabled, idle: cfg.idleEnabled, schedule: cfg.scheduleEnabled }));
+    LOG('已加载', JSON.stringify({ enabled: cfg.enabled, idle: cfg.idleEnabled, schedule: cfg.scheduleEnabled, self: cfg.selfScheduled.length }));
 }
 
 jQuery(() => { setTimeout(boot, 800); });
@@ -651,11 +876,19 @@ window.__activeMessage = {
         thresholdMin: Math.round(idleThresholdMs() / 60000),
         today: `${countUsed()}/${cfg.maxPerDay}`,
         inWindow: inActiveWindow(new Date()),
+        selfPending: cfg.selfScheduled.length,
+        selfNext: cfg.selfScheduled.length
+            ? Math.min(...cfg.selfScheduled.map((x) => x.dueAt))
+            : 0,
     }),
+    getSelf: () => cfg.selfScheduled,
     fire: () => speak(buildIdleHint(Number(cfg.idleMinutes) || 30), 'manual'),
     parseClock,
     inActiveWindow,
     buildIdleHint,
+    parseSelfSpec,
+    scanSelfSchedule,
+    processSelfDue,
     // 调试/测试用：改配置不改盘
     setConfig: (patch) => { Object.assign(cfg, patch || {}); return cfg; },
     tick: () => tick(),
