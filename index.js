@@ -286,8 +286,7 @@ function selfPromptText(item, lateMinutes) {
     const hhmm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
     const tpl = String(cfg.selfPrompt || '').trim() || DEFAULT_SELF_PROMPT;
     let out = String(tpl)
-        .replace(/\{time\}/g, hhmm)
-        .replace(/\{note\}/g, item.note || '');
+        .replace(/\{time\}/g, hhmm);
     if (lateMinutes > 1) out += `（比原定时间晚了 ${lateMinutes} 分钟。）`;
     return out;
 }
@@ -331,12 +330,10 @@ function scanSelfSchedule() {
             continue;
         }
 
-        const before = text.slice(0, m.index).replace(/\s+/g, ' ').trim();
         cfg.selfScheduled.push({
             id: 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
             dueAt,
             spec,
-            note: before.slice(-80),
             chatId: c.chatId,
             createdAt: now,
             retryAfter: 0,
@@ -344,7 +341,7 @@ function scanSelfSchedule() {
         cfg.selfProcessed.push(key);
         cfg.selfProcessed = cfg.selfProcessed.slice(-200);
         changed = true;
-        LOG('已预约：', new Date(dueAt).toLocaleString(), '|', before.slice(-30));
+        LOG('已预约：', new Date(dueAt).toLocaleString());
     }
 
     if (changed) { save(); renderAll(); }
@@ -526,7 +523,7 @@ const PANEL_HTML = `
             <label for="am_self_prompt">触发时发给模型的提示词：</label>
           </div>
           <textarea id="am_self_prompt" class="text_pole" rows="2" placeholder="（现在是 {time}，已经到了你之前决定主动发消息的时间了。）"></textarea>
-          <small>可用占位符：<code>{time}</code> 当前时间、<code>{note}</code> 预约时那句话。留空则用默认文案。</small>
+          <small>可用占位符：<code>{time}</code> 当前时间。留空则用默认文案。</small>
           <div class="am-row">
             <label for="am_self_max_pending">待触发上限：</label>
             <input type="number" id="am_self_max_pending" min="1" max="50" step="1" style="width:70px">
@@ -805,11 +802,9 @@ function renderSelf() {
     const sorted = cfg.selfScheduled.slice().sort((a, b) => a.dueAt - b.dueAt);
     host.innerHTML = sorted.map((it) => {
         const due = new Date(it.dueAt).toLocaleString();
-        const note = String(it.note || '').replace(/</g, '&lt;');
         return `<div class="am-item">
             <div style="flex:1; min-width:0">
                 <div>${due} <small>(${it.spec})</small></div>
-                <small>${note}</small>
             </div>
             <button type="button" class="menu_button am-self-del" data-id="${it.id}">取消</button>
         </div>`;
