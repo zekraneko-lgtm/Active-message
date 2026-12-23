@@ -10,10 +10,12 @@
 
 const MODULE = 'active_message';
 const HINT_KEY = 'gg_active_message_hint';
+const STATE_KEY = 'gg_active_message_state';
 const TICK_MS = 30 * 1000;
 
 // 自调度标记：<找老婆 22:00> 或 <找老婆 +30>
 const SELF_TAG_RE = /^[ \t]*<找老婆\s*(\d{1,2}:\d{2}|[+＋]\d+)\s*>[^\n]*$/gm;
+const CANCEL_TAG_RE = /^[ \t]*<取消找老婆(?:\s*(\d{1,2}:\d{2}|[+＋]\d+))?\s*>[^\n]*$/gm;
 const DEFAULT_SELF_PROMPT = '（现在是 {time}，已经到了你之前决定主动发消息的时间了。）';
 
 // extension_prompt_types.IN_CHAT = 1, extension_prompt_roles.SYSTEM = 0
@@ -86,6 +88,7 @@ function save() {
     try {
         c.extensionSettings[MODULE] = cfg;
         c.saveSettingsDebounced();
+        syncStatePrompt();
     } catch (e) { LOG('保存失败', e); }
 }
 
@@ -291,6 +294,97 @@ function selfPromptText(item, lateMinutes) {
     return out;
 }
 
+/* ================= 给模型看的时间轴 ================= */
+
+function fmtDueTime(ts) {
+    const d = new Date(ts);
+    const now = new Date();
+    const hhmm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    const dayStart = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((dayStart(d) - dayStart(now)) / 86400000);
+    if (diff === 0) return '今天 ' + hhmm;
+    if (diff === 1) return '明天 ' + hhmm;
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+}
+
+/** 估算下一次空闲触发的时间（按分钟模拟活跃时段，最多看 48 小时） */
+function estimateIdleFireAt(now) {
+    if (!cfg.idleEnabled) return 0;
+    if (!quotaLeft()) return 0;
+
+    let remaining = Math.max(0, idleThresholdMs() - (cfg.state.idleAccumMs || 0));
+    if (remaining <= 0) return now;
+
+    const step = 60000;
+    let t = now;
+    for (let i = 0; i < 60 * 48; i++) {
+        if (inActiveWindow(new Date(t))) {
+            if (remaining <= step) return t + remaining;
+            remaining -= step;
+        }
+        t += step;
+    }
+    return 0;
+}
+
+/** 拼出注入给模型的「后台状态」：当前时间 + 接下来会自动触发的时间轴 */
+function buildStatePrompt() {
+    if (!cfg || !cfg.enabled) return '';
+
+    const c = ctx();
+    const now = Date.now();
+    const nowDate = new Date(now);
+    const hhmm = String(nowDate.getHours()).padStart(2, '0') + ':' + String(nowDate.getMinutes()).padStart(2, '0');
+
+    const events = [];
+
+    const idleAt = estimateIdleFireAt(now);
+    if (idleAt) {
+        events.push({
+            at: idleAt,
+            label: `空闲触发（对方约 ${cfg.idleMinutes} 分钟没说话时自动叫你来；中间再聊会自动顺延）`,
+        });
+    }
+
+    if (cfg.scheduleEnabled) {
+        for (const item of cfg.items) {
+            if (!item.enabled) continue;
+            if (!item.nextAt) item.nextAt = computeNextAt(item);
+            if (item.nextAt && item.nextAt > now) {
+                events.push({ at: item.nextAt, label: '定时任务' });
+            }
+        }
+    }
+
+    const chatId = c && c.chatId;
+    for (const item of cfg.selfScheduled) {
+        if (chatId && item.chatId && item.chatId !== chatId) continue;
+        if (item.dueAt > now) events.push({ at: item.dueAt, label: '你预约的' });
+    }
+
+    if (!events.length) return '';
+
+    events.sort((a, b) => a.at - b.at);
+
+    const lines = [
+        '（后台状态，仅你可见，不要在回复里提及）',
+        `现在是 ${hhmm}。`,
+        '接下来会自动触发你主动联系对方的时间：',
+        ...events.map((e) => `· ${fmtDueTime(e.at)}  ${e.label}`),
+        '想更早或另找时间，可以写 <找老婆 HH:mm> 或 <找老婆 +N>；已经列出的时间不用重复预约。',
+        '要取消：<取消找老婆 HH:mm>（不带时间 = 全部取消）。',
+    ];
+    return lines.join('\n');
+}
+
+function syncStatePrompt() {
+    const c = ctx();
+    if (!c || typeof c.setExtensionPrompt !== 'function') return;
+    try {
+        c.setExtensionPrompt(STATE_KEY, buildStatePrompt(), PROMPT_IN_CHAT, 0, false, PROMPT_ROLE_SYSTEM);
+    } catch (e) { }
+}
+
 /** 扫描最后一条 AI 消息里的 <找老婆 …> 标记，登记待触发 */
 function scanSelfSchedule() {
     if (!cfg) return;
@@ -302,11 +396,43 @@ function scanSelfSchedule() {
     if (!msg || msg.is_user || msg.is_system) return;
 
     const text = String(msg.mes || '');
-    if (!text.includes('<找老婆')) return;
+    if (!text.includes('找老婆')) return;
 
-    const re = new RegExp(SELF_TAG_RE.source, SELF_TAG_RE.flags);
     let m;
     let changed = false;
+
+    // 先处理取消：<取消找老婆 22:00>（按 HH:mm 匹配，不限日期）/ <取消找老婆> 取消当前聊天的全部
+    const cancelRe = new RegExp(CANCEL_TAG_RE.source, CANCEL_TAG_RE.flags);
+    let cm;
+    while ((cm = cancelRe.exec(text)) !== null) {
+        const spec = cm[1];
+        const before = cfg.selfScheduled.length;
+
+        if (!spec) {
+            cfg.selfScheduled = cfg.selfScheduled.filter((x) => x.chatId !== c.chatId);
+        } else if (/^[+＋]\d+$/.test(spec)) {
+            const due = parseSelfSpec(spec);
+            cfg.selfScheduled = due
+                ? cfg.selfScheduled.filter((x) => !(x.chatId === c.chatId && Math.abs(x.dueAt - due) < 60000))
+                : cfg.selfScheduled;
+        } else {
+            const tm = /^(\d{1,2}):(\d{2})$/.exec(spec);
+            cfg.selfScheduled = tm
+                ? cfg.selfScheduled.filter((x) => {
+                    if (x.chatId !== c.chatId) return true;
+                    const d = new Date(x.dueAt);
+                    return !(d.getHours() === parseInt(tm[1], 10) && d.getMinutes() === parseInt(tm[2], 10));
+                })
+                : cfg.selfScheduled;
+        }
+
+        if (cfg.selfScheduled.length !== before) {
+            changed = true;
+            LOG('已取消预约：', spec || '全部');
+        }
+    }
+
+    const re = new RegExp(SELF_TAG_RE.source, SELF_TAG_RE.flags);
 
     while ((m = re.exec(text)) !== null) {
         const spec = m[1];
@@ -518,7 +644,7 @@ const PANEL_HTML = `
 
         <fieldset>
           <legend>自调度（角色自己约时间）</legend>
-          <small>角色在回复里写 <code>&lt;找老婆 22:00&gt;</code> 或 <code>&lt;找老婆 +30&gt;</code>，到点自动触发。</small>
+          <small>角色在回复里写 <code>&lt;找老婆 22:00&gt;</code> 或 <code>&lt;找老婆 +30&gt;</code>，到点自动触发；取消写 <code>&lt;取消找老婆 22:00&gt;</code>（不带时间 = 全部取消）。</small>
           <div class="am-row" style="margin-top:10px">
             <label for="am_self_prompt">触发时发给模型的提示词：</label>
           </div>
@@ -857,6 +983,7 @@ async function boot() {
     bindPanel();
     startTimer();
     renderAll();
+    syncStatePrompt();
     LOG('已加载', JSON.stringify({ enabled: cfg.enabled, idle: cfg.idleEnabled, schedule: cfg.scheduleEnabled, self: cfg.selfScheduled.length }));
 }
 
@@ -881,6 +1008,7 @@ window.__activeMessage = {
     parseClock,
     inActiveWindow,
     buildIdleHint,
+    buildStatePrompt,
     parseSelfSpec,
     scanSelfSchedule,
     processSelfDue,
