@@ -44,6 +44,9 @@ const DEFAULTS = {
     selfMissedHours: 6,
     selfScheduled: [],
     selfProcessed: [],
+    // 后台状态（时间轴）注入
+    stateTemplate: '',
+    stateInjectEnabled: true,
     items: [],
     history: [],
     state: {
@@ -327,15 +330,12 @@ function estimateIdleFireAt(now) {
     return 0;
 }
 
-/** 拼出注入给模型的「后台状态」：当前时间 + 接下来会自动触发的时间轴 */
-function buildStatePrompt() {
-    if (!cfg || !cfg.enabled) return '';
+/** 拼出时间轴列表；没有任何事件时返回「（暂无）」 */
+function buildTimelineText() {
+    if (!cfg || !cfg.enabled) return '（暂无）';
 
     const c = ctx();
     const now = Date.now();
-    const nowDate = new Date(now);
-    const hhmm = String(nowDate.getHours()).padStart(2, '0') + ':' + String(nowDate.getMinutes()).padStart(2, '0');
-
     const events = [];
 
     const idleAt = estimateIdleFireAt(now);
@@ -362,26 +362,40 @@ function buildStatePrompt() {
         if (item.dueAt > now) events.push({ at: item.dueAt, label: '你预约的' });
     }
 
-    if (!events.length) return '';
+    if (!events.length) return '（暂无）';
 
     events.sort((a, b) => a.at - b.at);
+    return events.map((e) => `· ${fmtDueTime(e.at)}  ${e.label}`).join('\n');
+}
 
-    const lines = [
-        '（后台状态，仅你可见，不要在回复里提及）',
-        `现在是 ${hhmm}。`,
-        '接下来会自动触发你主动联系对方的时间：',
-        ...events.map((e) => `· ${fmtDueTime(e.at)}  ${e.label}`),
-        '想更早或另找时间，可以写 <找老婆 HH:mm> 或 <找老婆 +N>；已经列出的时间不用重复预约。',
-        '要取消：<取消找老婆 HH:mm>（不带时间 = 全部取消）。',
-    ];
-    return lines.join('\n');
+const DEFAULT_STATE_TEMPLATE = [
+    '（后台状态，仅你可见，不要在回复里提及）',
+    '现在是 {time}。',
+    '接下来会自动触发你主动联系对方的时间：',
+    '{timeline}',
+    '想更早或另找时间，可以写 <找老婆 HH:mm> 或 <找老婆 +N>；已经列出的时间不用重复预约。',
+    '要取消：<取消找老婆 HH:mm>（不带时间 = 全部取消）。',
+].join('\n');
+
+/** 拼出注入给模型的「后台状态」 */
+function buildStatePrompt() {
+    if (!cfg || !cfg.enabled) return '';
+
+    const nowDate = new Date();
+    const hhmm = String(nowDate.getHours()).padStart(2, '0') + ':' + String(nowDate.getMinutes()).padStart(2, '0');
+    const tpl = String(cfg.stateTemplate || '').trim() || DEFAULT_STATE_TEMPLATE;
+
+    return String(tpl)
+        .replace(/\{time\}/g, hhmm)
+        .replace(/\{timeline\}/g, buildTimelineText());
 }
 
 function syncStatePrompt() {
     const c = ctx();
     if (!c || typeof c.setExtensionPrompt !== 'function') return;
+    const text = cfg && cfg.stateInjectEnabled !== false ? buildStatePrompt() : '';
     try {
-        c.setExtensionPrompt(STATE_KEY, buildStatePrompt(), PROMPT_IN_CHAT, 0, false, PROMPT_ROLE_SYSTEM);
+        c.setExtensionPrompt(STATE_KEY, text, PROMPT_IN_CHAT, 0, false, PROMPT_ROLE_SYSTEM);
     } catch (e) { }
 }
 
@@ -666,6 +680,17 @@ const PANEL_HTML = `
         </fieldset>
 
         <fieldset>
+          <legend>给模型的后台状态（时间轴）</legend>
+          <label><input type="checkbox" id="am_state_inject"> 自动注入（放在对话末尾，不显示在聊天里）</label>
+          <small>关掉后可在预设 / 角色卡里写 <code>{{activeTimeline}}</code>，只插入时间轴列表。</small>
+          <div class="am-row" style="margin-top:10px">
+            <label for="am_state_template">注入模板：</label>
+          </div>
+          <textarea id="am_state_template" class="text_pole" rows="6" placeholder="（后台状态，仅你可见，不要在回复里提及）&#10;现在是 {time}。&#10;接下来会自动触发你主动联系对方的时间：&#10;{timeline}"></textarea>
+          <small>可用占位符：<code>{time}</code> 当前时间、<code>{timeline}</code> 时间轴列表；ST 宏（<code>{{user}}</code> 等）也会生效。留空用默认模板。</small>
+        </fieldset>
+
+        <fieldset>
           <legend>限制</legend>
           <div class="am-row">
             <label for="am_max_per_day">每天最多：</label>
@@ -800,6 +825,8 @@ function bindPanel() {
     bindText('#am_active_end', 'activeEnd');
     bindText('#am_idle_prompt', 'idlePrompt');
     bindText('#am_self_prompt', 'selfPrompt');
+    bindCheck('#am_state_inject', 'stateInjectEnabled');
+    bindText('#am_state_template', 'stateTemplate');
     bindNum('#am_self_max_pending', 'selfMaxPending');
     bindNum('#am_self_max_lead', 'selfMaxLeadHours');
     bindNum('#am_self_missed', 'selfMissedHours');
@@ -953,6 +980,48 @@ function renderAll() {
 
 /* ================= 启动 ================= */
 
+let timelineMacroRegistered = false;
+
+/** 注册 {{activeTimeline}} 宏：只返回时间轴列表（文字模板由用户在预设里自己写） */
+function registerTimelineMacro() {
+    if (timelineMacroRegistered) return;
+    const c = ctx();
+    if (!c) return;
+
+    const handler = () => {
+        try {
+            let text = buildTimelineText();
+            try {
+                if (typeof c.substituteParams === 'function') text = c.substituteParams(text);
+            } catch (e) { }
+            return text;
+        } catch (e) {
+            return '（暂无）';
+        }
+    };
+
+    try {
+        if (c.macros && typeof c.macros.register === 'function') {
+            try { c.macros.registry?.unregisterMacro?.('activeTimeline'); } catch (e) { }
+            const def = c.macros.register('activeTimeline', {
+                description: '主动消息：接下来会自动触发角色主动联系的时间轴',
+                exampleUsage: ['{{activeTimeline}}'],
+                handler,
+            });
+            timelineMacroRegistered = !!def;
+            LOG(timelineMacroRegistered ? '宏 {{activeTimeline}} 已注册' : '宏 {{activeTimeline}} 注册失败');
+            return;
+        }
+        if (typeof c.registerMacro === 'function') {
+            c.registerMacro('activeTimeline', handler, '主动消息时间轴');
+            timelineMacroRegistered = true;
+            LOG('宏 {{activeTimeline}} 已注册（旧接口）');
+        }
+    } catch (e) {
+        LOG('宏注册异常：', e);
+    }
+}
+
 async function boot() {
     const c = ctx();
     if (!c) { setTimeout(boot, 500); return; }
@@ -984,6 +1053,7 @@ async function boot() {
     startTimer();
     renderAll();
     syncStatePrompt();
+    registerTimelineMacro();
     LOG('已加载', JSON.stringify({ enabled: cfg.enabled, idle: cfg.idleEnabled, schedule: cfg.scheduleEnabled, self: cfg.selfScheduled.length }));
 }
 
@@ -1009,6 +1079,7 @@ window.__activeMessage = {
     inActiveWindow,
     buildIdleHint,
     buildStatePrompt,
+    buildTimelineText,
     parseSelfSpec,
     scanSelfSchedule,
     processSelfDue,
